@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Teacher agent: quizzes you on a document every 30 minutes. Uses Claude Code CLI."""
+"""Teacher agent: asks questions until all main topics in a document are covered."""
 
 import re
 import subprocess
 import sys
-import time
 
 
 def load_url(url: str) -> str:
@@ -50,23 +49,33 @@ def ask_claude(prompt: str) -> str:
     return result.stdout.strip()
 
 
-def generate_questions(doc: str) -> list[str]:
+def format_history(history: list[dict]) -> str:
+    lines = []
+    for entry in history:
+        lines.append(f"Q: {entry['question']}")
+        lines.append(f"A: {entry['answer']}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def next_question(doc: str, history: list[dict]) -> str | None:
+    """Return next question, or None if all main topics covered."""
+    history_text = format_history(history) if history else "None yet."
     prompt = (
-        "You are a teacher. Based on this document, generate exactly 5 questions "
-        "to test deep understanding — mix factual, conceptual, and applied questions.\n"
-        "Output ONLY the questions, one per line, numbered 1-5. No intro, no explanation.\n\n"
-        f"Document:\n{doc[:20000]}"
+        "You are a teacher working through a document with a student.\n"
+        "Your goal: ask questions until all the main topics are covered.\n\n"
+        "Rules:\n"
+        "- If important topics remain uncovered, output ONLY the next question. No prefix, no explanation.\n"
+        "- If all main topics have been adequately covered, output exactly: DONE\n"
+        "- Never repeat a topic already covered.\n"
+        "- Ask one question at a time. Mix factual, conceptual, and applied.\n\n"
+        f"Document:\n{doc[:20000]}\n\n"
+        f"Q&A so far:\n{history_text}"
     )
-    raw = ask_claude(prompt)
-    questions = []
-    for line in raw.split("\n"):
-        line = line.strip()
-        if not line:
-            continue
-        q = re.sub(r"^\d+[\.\)]\s*", "", line)
-        if q:
-            questions.append(q)
-    return questions[:5]
+    response = ask_claude(prompt).strip()
+    if response.upper() == "DONE" or response.upper().startswith("DONE"):
+        return None
+    return response
 
 
 def evaluate_answer(doc: str, question: str, answer: str) -> str:
@@ -81,29 +90,40 @@ def evaluate_answer(doc: str, question: str, answer: str) -> str:
     return ask_claude(prompt)
 
 
-def run_quiz(doc: str, session: int) -> None:
-    print(f"\n{'=' * 60}")
-    print(f"  QUIZ SESSION #{session}")
-    print(f"{'=' * 60}\n")
-    print("Generating questions...\n")
+def run_session(doc: str) -> None:
+    print("\n" + "=" * 60)
+    print("  TEACHER AGENT — answering until all topics covered")
+    print("=" * 60 + "\n")
 
-    try:
-        questions = generate_questions(doc)
-    except Exception as e:
-        print(f"Error generating questions: {e}")
-        return
+    history: list[dict] = []
+    q_num = 0
 
-    for i, question in enumerate(questions, 1):
-        print(f"Q{i}/5: {question}")
+    while True:
+        print("Thinking...", end="", flush=True)
+        try:
+            question = next_question(doc, history)
+        except Exception as e:
+            print(f"\rError: {e}")
+            break
+
+        print(f"\r{' ' * 15}\r", end="")
+
+        if question is None:
+            print("All main topics covered. Session complete.\n")
+            break
+
+        q_num += 1
+        print(f"Q{q_num}: {question}")
+
         try:
             answer = input("\nAnswer: ").strip()
         except EOFError:
-            print("\n[No input — skipped]")
-            continue
+            print("\n[No input — exiting]")
+            break
 
         if not answer:
-            print("[Skipped]\n")
-            print("-" * 40)
+            print("[Skipped]\n" + "-" * 40)
+            history.append({"question": question, "answer": "[skipped]"})
             continue
 
         print("Evaluating...", end="", flush=True)
@@ -111,13 +131,13 @@ def run_quiz(doc: str, session: int) -> None:
             feedback = evaluate_answer(doc, question, answer)
         except Exception as e:
             print(f"\rError: {e}")
+            history.append({"question": question, "answer": answer})
             continue
+
         print(f"\r{' ' * 15}\r", end="")
         print(f"Feedback: {feedback}\n")
         print("-" * 40)
-
-    print(f"\nSession #{session} done. Next quiz in 30 minutes.")
-    print("Ctrl+C to exit.\n")
+        history.append({"question": question, "answer": answer})
 
 
 def main() -> None:
@@ -129,7 +149,6 @@ def main() -> None:
         print("    python teacher_agent.py notes.txt")
         sys.exit(1)
 
-    # Verify claude CLI available
     check = subprocess.run(["claude", "--version"], capture_output=True)
     if check.returncode != 0:
         print("Error: 'claude' CLI not found in PATH. Install Claude Code first.")
@@ -146,16 +165,8 @@ def main() -> None:
 
     print(f"Loaded {len(doc):,} characters.\n")
 
-    session = 1
     try:
-        while True:
-            run_quiz(doc, session)
-            session += 1
-            for remaining in range(30 * 60, 0, -60):
-                mins = remaining // 60
-                print(f"\rNext quiz in {mins} min...  ", end="", flush=True)
-                time.sleep(60)
-            print()
+        run_session(doc)
     except KeyboardInterrupt:
         print("\nExiting.")
 
